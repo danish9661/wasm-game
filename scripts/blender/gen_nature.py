@@ -13,6 +13,8 @@ from common import *
 
 import math
 
+from pillar_refine import build_pillar_col
+
 # ---------------------------------------------------------------------------
 # Scene + shared palette materials
 # ---------------------------------------------------------------------------
@@ -365,14 +367,10 @@ def build_crate_box():
 
 
 def build_pillar():
-    col = collection("pillar")
-    box("foot", (0, 0, 0.07), (0.56, 0.56, 0.14), MAT["stone_dark"], col)
-    cyl("shaft", (0, 0, 0.78), 0.19, 1.28, MAT["stone"], col, 8)
-    cyl("ring_low", (0, 0, 0.20), 0.23, 0.08, MAT["iron"], col, 8)
-    cyl("ring_high", (0, 0, 1.34), 0.23, 0.08, MAT["iron"], col, 8)
-    box("capital", (0, 0, 1.49), (0.52, 0.52, 0.14), MAT["stone_light"], col)
-    box("cap_trim", (0, 0, 1.575), (0.30, 0.30, 0.03), MAT["gold"], col)
-    return col
+    # QA rebuild: carved waystone (chamfered foot/capital, courses, flutes,
+    # recessed gold inlay and finial). Authored in pillar_refine.py so the
+    # standalone rebuild and the full generator emit the identical GLB.
+    return build_pillar_col()
 
 
 # ---------------------------------------------------------------------------

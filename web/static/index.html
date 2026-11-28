@@ -105,6 +105,7 @@
         <span class="k">Y</span><span class="d">Pack a stone block on the faced tile (2 stone — walls like a wall; dig it back with E)</span>
         <span class="k">J / K</span><span class="d">Attack (swing or loose). HOLD to charge a heavy finisher (1.5–2.5x). Strike mid-dodge for a dash attack. Hit foes from behind for backstab bonus (daggers 2.5x)</span>
         <span class="k">P</span><span class="d">Cycle equipped weapon (Fists → Dagger → Sword → Axe → Spear → Hammer → Mace → Bow → Crossbow → Scythe)</span>
+        <span class="k">3 / 4</span><span class="d">Switch renderer: 3 = 3D glTF view, 4 = classic 2.5D view</span>
         <span class="k">Weapon bar</span><span class="d">Tap / click an owned weapon to equip it directly — locked slots are dimmed. Hold Shift to raise your shield (🛡 BLOCK chip); tap FPS to collapse the debug row</span>        <span class="k">C</span><span class="d">Eat food to restore hunger</span>
         <span class="k">T</span><span class="d">Drink at a well / shoreline (restores thirst)</span>
         <span class="k">Shift</span><span class="d">Hold to block (raises guard, cuts incoming damage)</span>
@@ -1746,10 +1747,15 @@
               toggleCodex();
               if (!e.repeat) playSfx('codex');
             }
-            // Digit3: swap the live game canvas between the 3D glTF vertical
-            // slice and the original 2.5D quad renderer (gameplay is unchanged).
+            // 3 = always enable the 3D glTF view, 4 = legacy 2.5D view.
+            // A plain toggle was error-prone because the 3D view auto-enables
+            // when its models finish loading: pressing 3 then silently switched
+            // back to 2.5D. Explicit keys keep the two renderers unambiguous.
             if (e.code === 'Digit3' && !e.repeat) {
-              try { set_render3d(!render3d_enabled()); } catch (_) {}
+              try { set_render3d(true); } catch (_) {}
+            }
+            if (e.code === 'Digit4' && !e.repeat) {
+              try { set_render3d(false); } catch (_) {}
             }
             if (!e.repeat) {
               if (e.code === 'KeyC') playSfx('eat');

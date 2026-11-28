@@ -15,27 +15,42 @@ use std::cell::RefCell;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
-/// Floats per instance: 4 mat4 columns + tint rgba.
-const INSTANCE_FLOATS: usize = 20;
-const INSTANCE_STRIDE: u64 = (INSTANCE_FLOATS * 4) as u64;
+/// Instance layout: 4 mat4 columns (64B) + tint rgba (16B) + joint offset (4B).
+/// The last word is a `u32` slot offset into the shared joint matrix buffer;
+/// the flat pipeline ignores it, so both pipelines share one instance buffer.
+const INSTANCE_BYTES: usize = 84;
+const INSTANCE_STRIDE: u64 = INSTANCE_BYTES as u64;
 
 /// Uniform block: view_proj(64) + 7 vec4s = 176 bytes, std140 friendly.
 const GLOBALS_FLOATS: usize = 16 + 7 * 4;
 
-/// One instance = model transform (column-major mat4) + tint multiplier.
+/// Storage buffer default: 64 joint matrices (4 KiB).
+const JOINT_CAPACITY: usize = 64;
+/// Bytes in one joint matrix (column-major mat4 of f32).
+const JOINT_MATRIX_BYTES: u64 = 64;
+
+/// One instance = model transform (column-major mat4), tint multiplier and a
+/// joint-slot offset for skinned draws (0 for everything else).
 #[derive(Clone, Copy)]
 pub struct Instance {
     pub transform: Mat4,
     pub tint: [f32; 4],
+    pub joint_offset: u32,
 }
 
 impl Instance {
-    fn floats(&self) -> [f32; INSTANCE_FLOATS] {
-        let mut out = [0.0f32; INSTANCE_FLOATS];
+    fn bytes(&self) -> [u8; INSTANCE_BYTES] {
+        let mut out = [0u8; INSTANCE_BYTES];
         for (c, col) in self.transform.iter().enumerate() {
-            out[c * 4..c * 4 + 4].copy_from_slice(col);
+            for (r, value) in col.iter().enumerate() {
+                out[(c * 4 + r) * 4..(c * 4 + r) * 4 + 4]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
         }
-        out[16..20].copy_from_slice(&self.tint);
+        for (i, value) in self.tint.iter().enumerate() {
+            out[64 + i * 4..68 + i * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        out[80..84].copy_from_slice(&self.joint_offset.to_le_bytes());
         out
     }
 }
@@ -61,6 +76,8 @@ struct Group {
     /// Byte offset into the shared instance buffer.
     instance_offset: u64,
     count: u32,
+    /// Draw with the skinning pipeline (model carries JOINTS_0/WEIGHTS_0).
+    skinned: bool,
 }
 
 thread_local! {
@@ -79,6 +96,9 @@ struct Globals {
     fog: vec4<f32>,        // rgb = fog colour, w = density
 };
 @group(0) @binding(0) var<uniform> g: Globals;
+// Flat joint matrices, one mat4 per joint slot. Instances index into this with
+// their own offset so several skinned characters can share the buffer.
+@group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -113,19 +133,73 @@ fn vs_main(
     return out;
 }
 
+/// Skinned variant: positions/normals are mesh-local and get blended by four
+/// joint matrices before the instance transform. JOINTS_0 are compact joint
+/// slots; slot 0 is the identity joint, so unused influences are harmless.
+@vertex
+fn vs_skinned(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) j0: vec4<u32>,
+    @location(4) w0: vec4<f32>,
+    @location(5) c0: vec4<f32>,
+    @location(6) c1: vec4<f32>,
+    @location(7) c2: vec4<f32>,
+    @location(8) c3: vec4<f32>,
+    @location(9) tint: vec4<f32>,
+    @location(10) joff: u32,
+) -> VOut {
+    let count = max(arrayLength(&joints), 1u);
+    let off = min(joff, count - 1u);
+    let idx = min(j0, vec4<u32>(count - 1u));
+    let skin = joints[off + idx.x] * w0.x
+             + joints[off + idx.y] * w0.y
+             + joints[off + idx.z] * w0.z
+             + joints[off + idx.w] * w0.w;
+    let skinned_pos = skin * vec4<f32>(pos, 1.0);
+    let model = mat4x4<f32>(c0, c1, c2, c3);
+    let wp = model * skinned_pos;
+    var out: VOut;
+    out.clip = g.view_proj * wp;
+    out.world = wp.xyz;
+    out.normal = normalize((model * skin * vec4<f32>(normal, 0.0)).xyz);
+    out.color = color * tint.rgb;
+    out.dist = length(wp.xyz - g.eye.xyz);
+    out.alpha = tint.a;
+    return out;
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    // Flat-shaded look: quantise the sun term into a few discrete bands.
-    let raw = max(dot(n, normalize(g.sun_dir.xyz)), 0.0);
-    let lit = floor(raw * 4.0 + 0.5) / 4.0;
-    var col = in.color * (g.ambient.rgb + g.sun_color.rgb * g.sun_dir.w * lit);
-    // Single warm point light (campfire / night accent) with linear falloff.
+    let sun = normalize(g.sun_dir.xyz);
+    // Flat-shaded look: quantise the sun term into a few discrete bands, but
+    // lift the darkest band so faces turned away from the sun never crush to
+    // near-black. The bands stay distinct, just less brutal.
+    let raw = max(dot(n, sun), 0.0);
+    let band = floor(raw * 4.0 + 0.5) / 4.0;
+    let lit = 0.22 + 0.78 * band;
+    // Gentle quantised fill from the opposite hemisphere keeps back faces
+    // readable without flattening the stylised lighting.
+    let back = floor(max(dot(n, -sun), 0.0) * 2.0 + 0.5) / 2.0;
+    // Gentle tint lift for the very darkest palette entries (deep water,
+    // swamp), tapering off by midtones so brighter colours keep their exact
+    // authored hue. This is what keeps dark biomes readable in daytime.
+    let base_lum = dot(in.color, vec3<f32>(0.299, 0.587, 0.114));
+    let lift = (1.0 - smoothstep(0.02, 0.35, base_lum)) * 0.09;
+    let base = in.color + vec3<f32>(lift * 1.05, lift, lift * 0.8);
+    var col = base * (g.ambient.rgb * (1.0 + 0.18 * back)
+                    + g.sun_color.rgb * (g.sun_dir.w * lit));
+    // Warm point light (campfire / night accent) with linear falloff. It is
+    // additive on top of ambient + sun, so night scenes stay lit away from
+    // the fire instead of depending on this one light.
     let to_light = g.point_pos.xyz - in.world;
     let att = max(0.0, 1.0 - length(to_light) / max(g.point_pos.w, 0.001));
-    col += in.color * g.point_color.rgb * (g.point_color.w * att * att);
-    // Simple distance fog toward a dark diorama backdrop.
-    let f = clamp((in.dist - 20.0) * g.fog.w, 0.0, 1.0);
+    col += base * g.point_color.rgb * (g.point_color.w * att * att);
+    // Warm distance haze. Cap the blend so distant tiles keep their palette
+    // colour instead of disappearing into the fog.
+    let f = clamp((in.dist - 22.0) * g.fog.w, 0.0, 0.85);
     col = mix(col, g.fog.rgb, f);
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), in.alpha);
 }
@@ -153,13 +227,112 @@ fn create_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture
     })
 }
 
-/// Reusable 3D scene: pipeline, depth buffer, uniforms and instanced groups.
-/// Does not own a surface or device — the game renders it into whichever
-/// colour attachment it is presenting this frame.
+/// Build either the flat or the skinned render pipeline. Both share the same
+/// bind group layout (the flat shader simply ignores binding 1) and the same
+/// 84-byte instance buffer; only the vertex layouts and vertex entry differ.
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    skinned: bool,
+) -> wgpu::RenderPipeline {
+    let flat_model = wgpu::VertexBufferLayout {
+        array_stride: MODEL_VERTEX_STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3, // position
+            1 => Float32x3, // normal
+            2 => Float32x3, // colour
+        ],
+    };
+    let joints_attr = wgpu::VertexBufferLayout {
+        array_stride: 16,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![3 => Uint32x4],
+    };
+    let weights_attr = wgpu::VertexBufferLayout {
+        array_stride: 16,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![4 => Float32x4],
+    };
+    let flat_instance = wgpu::VertexBufferLayout {
+        array_stride: INSTANCE_STRIDE,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            3 => Float32x4, // instance columns 0..3
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x4, // tint
+        ],
+    };
+    let skinned_instance = wgpu::VertexBufferLayout {
+        array_stride: INSTANCE_STRIDE,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x4,
+            8 => Float32x4,
+            9 => Float32x4, // tint
+            10 => Uint32,   // joint-slot offset
+        ],
+    };
+    let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = if skinned {
+        vec![Some(flat_model), Some(joints_attr), Some(weights_attr), Some(skinned_instance)]
+    } else {
+        vec![Some(flat_model), Some(flat_instance)]
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if skinned { "scene3d_skinned_pipeline" } else { "scene3d_pipeline" }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            // Low-poly assets may not all agree on winding; keep both faces.
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Reusable 3D scene: pipelines, depth buffer, uniforms, joint matrices and
+/// instanced groups. Does not own a surface or device — the game renders it
+/// into whichever colour attachment it is presenting this frame.
 pub struct Scene3D {
     pipeline: wgpu::RenderPipeline,
+    skinned_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
+    bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    joint_buffer: wgpu::Buffer,
+    joint_capacity: usize,
     depth: wgpu::Texture,
     models: Vec<Model>,
     instance_buffer: wgpu::Buffer,
@@ -177,80 +350,36 @@ impl Scene3D {
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene3d_globals_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new((GLOBALS_FLOATS * 4) as u64),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new((GLOBALS_FLOATS * 4) as u64),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(JOINT_MATRIX_BYTES),
+                    },
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene3d_pipeline_layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene3d_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: MODEL_VERTEX_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3, // position
-                            1 => Float32x3, // normal
-                            2 => Float32x3, // colour
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: INSTANCE_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            3 => Float32x4, // instance columns 0..3
-                            4 => Float32x4,
-                            5 => Float32x4,
-                            6 => Float32x4,
-                            7 => Float32x4, // tint
-                        ],
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                // Low-poly assets may not all agree on winding; keep both faces.
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // Opaque geometry has alpha 1; billboards/effects fade.
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = create_pipeline(device, format, &pipeline_layout, &module, false);
+        let skinned_pipeline = create_pipeline(device, format, &pipeline_layout, &module, true);
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene3d_globals"),
@@ -258,13 +387,25 @@ impl Scene3D {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let joint_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene3d_joints"),
+            size: (JOINT_CAPACITY as u64) * JOINT_MATRIX_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene3d_globals_group"),
             layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: joint_buffer.as_entire_binding(),
+                },
+            ],
         });
         let depth = create_depth(device, width, height);
         // Placeholder instance buffer; replaced by `set_instances`.
@@ -277,8 +418,12 @@ impl Scene3D {
 
         Self {
             pipeline,
+            skinned_pipeline,
             globals_buffer,
+            bind_group_layout,
             bind_group,
+            joint_buffer,
+            joint_capacity: JOINT_CAPACITY,
             depth,
             models: Vec::new(),
             instance_buffer,
@@ -286,6 +431,38 @@ impl Scene3D {
             total_instances: 0,
             width,
             height,
+        }
+    }
+
+    /// Upload a freshly sampled joint matrix array. The storage buffer grows
+    /// (and its bind group is rebuilt) when a larger skeleton appears.
+    pub fn set_joints(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, matrices: &[f32]) {
+        let needed = ((matrices.len() + 15) / 16).max(1);
+        if needed > self.joint_capacity {
+            self.joint_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene3d_joints"),
+                size: (needed as u64) * JOINT_MATRIX_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.joint_capacity = needed;
+            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene3d_globals_group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.globals_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.joint_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        }
+        if !matrices.is_empty() {
+            queue.write_buffer(&self.joint_buffer, 0, f32_bytes(matrices));
         }
     }
 
@@ -308,25 +485,27 @@ impl Scene3D {
     /// Pack instances into the shared GPU buffer. One `draw_indexed` per model.
     /// The buffer grows on demand and is otherwise reused every frame.
     pub fn set_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, placements: Vec<Vec<Instance>>) {
-        let mut packed: Vec<f32> = Vec::new();
+        let mut packed: Vec<u8> = Vec::new();
         let mut groups = Vec::new();
         let mut total = 0u32;
         for (model_index, instances) in placements.into_iter().enumerate() {
             if instances.is_empty() || model_index >= self.models.len() {
                 continue;
             }
-            let offset = (packed.len() * 4) as u64;
+            let offset = packed.len() as u64;
+            let skinned = self.models[model_index].skinned;
             for inst in &instances {
-                packed.extend_from_slice(&inst.floats());
+                packed.extend_from_slice(&inst.bytes());
             }
             groups.push(Group {
                 model: model_index,
                 instance_offset: offset,
                 count: instances.len() as u32,
+                skinned,
             });
             total += instances.len() as u32;
         }
-        let bytes = f32_bytes(&packed);
+        let bytes = packed.as_slice();
         let needed = bytes.len().max(INSTANCE_STRIDE as usize) as u64;
         if self.instance_buffer.size() < needed {
             self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -377,17 +556,35 @@ impl Scene3D {
             data[c * 4..c * 4 + 4].copy_from_slice(col);
         }
         data[16..20].copy_from_slice(&[eye[0], eye[1], eye[2], 0.0]);
+        // Lift the daylight curve slightly so morning/midday read bright and
+        // pleasant, while still leaving a clear contrast with night. Night
+        // keeps a dim floor so geometry stays readable instead of pitch black.
+        let day = params.daylight.clamp(0.0, 1.0).powf(0.72);
+        let night = params.night.clamp(0.0, 1.0);
         // Warm sun, high in the sky; intensity follows the day/night clock.
-        data[20..24].copy_from_slice(&[0.45, 0.82, 0.35, 0.12 + 0.66 * params.daylight]);
-        data[24..28].copy_from_slice(&[1.0, 0.93, 0.82, 0.0]);
-        // Cool hemisphere fill (dimmer at night).
-        let amb = 0.18 + 0.30 * params.daylight;
-        data[28..32].copy_from_slice(&[0.42 * amb, 0.47 * amb, 0.56 * amb, 0.0]);
+        data[20..24].copy_from_slice(&[0.45, 0.82, 0.35, 0.06 + 0.66 * day]);
+        data[24..28].copy_from_slice(&[1.0, 0.94, 0.84, 0.0]);
+        // Hemisphere fill: warm-neutral by day, cool dusk by night. The floor
+        // is deliberately generous so shadow bands never go near-black.
+        let amb = 0.34 + 0.38 * day;
+        data[28..32].copy_from_slice(&[
+            (0.50 + 0.06 * day) * amb,
+            (0.52 + 0.02 * day) * amb,
+            (0.64 - 0.10 * day) * amb,
+            0.0,
+        ]);
         // Point light tracks the camera target (campfire-ish warm glow).
-        data[32..36].copy_from_slice(&[target[0], target[1] + 0.8, target[2], 6.0]);
-        data[36..40].copy_from_slice(&[1.0, 0.55, 0.25, 0.45 * params.night]);
-        // Fog colour + density.
-        data[40..44].copy_from_slice(&[0.05, 0.07, 0.11, 0.012]);
+        // Additive over the ambient base, with a slightly wider reach.
+        data[32..36].copy_from_slice(&[target[0], target[1] + 0.8, target[2], 7.0]);
+        data[36..40].copy_from_slice(&[1.0, 0.58, 0.28, 0.60 * night]);
+        // Warm haze: sandy at midday, dusky at night. Low density + capped
+        // shader blend keeps distant tiles colourful.
+        data[40..44].copy_from_slice(&[
+            0.16 + 0.36 * day,
+            0.15 + 0.32 * day,
+            0.18 + 0.20 * day,
+            0.007,
+        ]);
         queue.write_buffer(&self.globals_buffer, 0, f32_bytes(&data));
     }
 
@@ -418,19 +615,29 @@ impl Scene3D {
             multiview_mask: None,
         });
         if !self.groups.is_empty() {
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             for group in &self.groups {
                 let model = &self.models[group.model];
-                pass.set_vertex_buffer(0, model.vertex_buffer.slice(..));
-                pass.set_index_buffer(model.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_vertex_buffer(
-                    1,
-                    self.instance_buffer.slice(
-                        group.instance_offset
-                            ..group.instance_offset + group.count as u64 * INSTANCE_STRIDE,
-                    ),
+                let instances = self.instance_buffer.slice(
+                    group.instance_offset
+                        ..group.instance_offset + group.count as u64 * INSTANCE_STRIDE,
                 );
+                if group.skinned {
+                    pass.set_pipeline(&self.skinned_pipeline);
+                    pass.set_vertex_buffer(0, model.vertex_buffer.slice(..));
+                    if let Some(buf) = &model.joint_buffer {
+                        pass.set_vertex_buffer(1, buf.slice(..));
+                    }
+                    if let Some(buf) = &model.weight_buffer {
+                        pass.set_vertex_buffer(2, buf.slice(..));
+                    }
+                    pass.set_vertex_buffer(3, instances);
+                } else {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_vertex_buffer(0, model.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, instances);
+                }
+                pass.set_index_buffer(model.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..model.index_count, 0, 0..group.count);
             }
         }
@@ -660,7 +867,7 @@ pub(crate) fn instance_leaning(
         transform = math4::multiply(&transform, &math4::rotation_z(roll));
     }
     transform = math4::multiply(&transform, &math4::scaling(scale, scale, scale));
-    Instance { transform, tint }
+    Instance { transform, tint, joint_offset: 0 }
 }
 
 fn make_instance(x: f32, z: f32, yaw: f32, scale: f32, tint: [f32; 4]) -> Instance {

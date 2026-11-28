@@ -28,6 +28,8 @@ cp -r element_previews pkg/ 2>/dev/null || true
 rm -rf pkg/assets/models
 mkdir -p pkg/assets/models
 cp assets/models/*.glb pkg/assets/models/
+mkdir -p pkg/assets/models/skinned
+cp assets/models/skinned/*.glb pkg/assets/models/skinned/
 
 # Cache-bust: stamp the JS + WASM URLs with the commit SHA so a fresh GitHub
 # Pages deploy is never served from a stale browser/CDN cache. The base-named

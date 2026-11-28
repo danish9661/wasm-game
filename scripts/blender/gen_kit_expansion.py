@@ -12,6 +12,7 @@ import sys, os, math
 sys.path.insert(0, os.path.dirname(__file__))
 from common import new_scene, box, cyl, cone, ico, contact_sheet
 from expansion_common import P, collection, finalize, write_records
+from pillar_refine import build_kit_pillar_col
 import family_repairs as R
 
 new_scene()
@@ -366,7 +367,10 @@ def kit_builder(name, builder):
 
 
 ASSETS = [
-    (name, kit_builder(name, builder), target, "grid kit", notes)
+    # The standalone kit pillar is the QA-refined column; the cheap Frame
+    # builder above remains in use for the corner columns of both interiors.
+    (name, (lambda: build_kit_pillar_col()) if name == "kit_pillar"
+     else kit_builder(name, builder), target, "grid kit", notes)
     for name, builder, target, _grid, notes in KIT
 ] + [
     ("blacksmith_hall_interior", build_blacksmith_hall_interior,

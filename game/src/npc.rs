@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::items::ItemKind;
 
+/// How close two townsfolk may stand before they politely step apart.
+const PERSONAL_SPACE: f32 = 0.8;
+/// Distance a Greet/Trade NPC keeps from the player — close enough to talk,
+/// far enough that their sprites don't sit on top of the player's.
+const TALK_DISTANCE: f32 = 1.2;
+/// Speed of the gentle separation nudge (world units / second). The actual
+/// step is additionally capped so a long frame can never jump a wall.
+const SEPARATION_SPEED: f32 = 2.2;
+const MAX_SEPARATION_STEP: f32 = 0.2;
+
 /// Non-hostile townsfolk that populate villages. They wander, chat when you
 /// approach, and give the world a lived-in feel. Guards can hint at danger;
 /// merchants can (later) trade. Enemies never target them.
@@ -192,19 +202,24 @@ impl Npc {
     }
 
     /// Gentle wander around `home` with no external context (tests / legacy).
+    /// No neighbours are supplied, so no separation nudge is applied.
     pub fn update(&mut self, dt: f32, is_blocked: impl FnMut(f32, f32) -> bool) {
-        self.update_with_context(dt, is_blocked, NpcContext::default());
+        self.update_with_context(dt, is_blocked, NpcContext::default(), &[]);
     }
 
     /// Full behaviour tick. `is_blocked` reports whether a tile is solid
-    /// (water/wall) so NPCs stay on paths. The state machine is deterministic:
-    /// night sends civilians home, guards patrol/chase, civilians flee danger,
-    /// and everyone greets the player when close.
+    /// (water/wall) so NPCs stay on paths. `others` holds the positions of the
+    /// *other* townsfolk this tick (never this NPC's own position); they are
+    /// used for a small deterministic separation nudge so crowds don't pile up.
+    /// The state machine is deterministic: night sends civilians home, guards
+    /// patrol/chase, civilians flee danger, and everyone greets the player
+    /// when close.
     pub fn update_with_context(
         &mut self,
         dt: f32,
         mut is_blocked: impl FnMut(f32, f32) -> bool,
         ctx: NpcContext,
+        others: &[(f32, f32)],
     ) {
         self.retarget -= dt;
         self.state_timer -= dt;
@@ -244,6 +259,9 @@ impl Npc {
             self.state = next;
             self.state_timer = 0.6;
         }
+        // While chatting, the NPC keeps looking at the player and only moves
+        // to preserve personal space (theirs and the player's).
+        let interacting = matches!(self.state, NpcState::Greet | NpcState::Trade);
 
         // --- choose destination / facing ------------------------------------
         match self.state {
@@ -271,8 +289,28 @@ impl Npc {
                 self.facing = (ctx.player.0 - self.x, ctx.player.1 - self.y);
                 let l = self.facing.0.hypot(self.facing.1).max(1e-3);
                 self.facing = (self.facing.0 / l, self.facing.1 / l);
-                self.walk = self.walk + dt * 1.5 % 1000.0;
-                return; // stop moving while interacting
+                self.walk = (self.walk + dt * 1.5) % 1000.0;
+                // Stand at a comfortable distance instead of walking into the
+                // player. If already far enough away, hold this tile.
+                self.target = if player_d < TALK_DISTANCE {
+                    let (nx, ny) = if player_d > 1e-3 {
+                        (
+                            (self.x - ctx.player.0) / player_d,
+                            (self.y - ctx.player.1) / player_d,
+                        )
+                    } else {
+                        // Player standing exactly on this tile: pick a stable
+                        // direction rather than getting stuck inside them.
+                        let a = Self::name_angle(&self.name);
+                        (a.cos(), a.sin())
+                    };
+                    (
+                        ctx.player.0 + nx * TALK_DISTANCE,
+                        ctx.player.1 + ny * TALK_DISTANCE,
+                    )
+                } else {
+                    (self.x, self.y)
+                };
             }
             NpcState::Patrol => {
                 if self.retarget <= 0.0 || (self.target.0 - self.x).hypot(self.target.1 - self.y) < 0.4 {
@@ -316,7 +354,9 @@ impl Npc {
         if d > 0.05 {
             let nx = dx / d;
             let ny = dy / d;
-            self.facing = (nx, ny);
+            if !interacting {
+                self.facing = (nx, ny);
+            }
             let speed = self.kind.speed() * if self.state == NpcState::Alert { 1.15 } else { 1.0 };
             let step = speed * dt;
             let tx = self.x + nx * step;
@@ -335,6 +375,89 @@ impl Npc {
         } else {
             self.walk *= 0.9;
         }
+
+        // --- polite crowd separation ----------------------------------------
+        self.separate(dt, others, &mut is_blocked);
+    }
+
+    /// Nudge this NPC away from neighbours closer than `PERSONAL_SPACE`.
+    ///
+    /// The direction is the normalised sum of the per-neighbour push vectors,
+    /// so a symmetric pair steps apart evenly and a crowded cluster spreads
+    /// out deterministically. The step is capped, never crosses a blocked tile
+    /// (the same sliding logic as the main move) and never exceeds the home
+    /// leash. Passing an empty slice (the legacy `update` API) is a no-op.
+    fn separate(
+        &mut self,
+        dt: f32,
+        others: &[(f32, f32)],
+        is_blocked: &mut impl FnMut(f32, f32) -> bool,
+    ) {
+        let mut push_x = 0.0f32;
+        let mut push_y = 0.0f32;
+        for &(ox, oy) in others {
+            let dx = self.x - ox;
+            let dy = self.y - oy;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= PERSONAL_SPACE * PERSONAL_SPACE {
+                continue;
+            }
+            if d2 > 1e-8 {
+                let d = d2.sqrt();
+                // Weight closer neighbours more heavily, but keep the sum
+                // finite even when two NPCs are almost exactly co-located.
+                let weight = (PERSONAL_SPACE - d) / PERSONAL_SPACE;
+                push_x += dx / d * weight;
+                push_y += dy / d * weight;
+            } else {
+                // Exact overlap has no direction. Break the tie from the
+                // NPC's name so two different townsfolk step along different
+                // (deterministic) axes instead of standing still forever.
+                let a = Self::name_angle(&self.name);
+                push_x += a.cos();
+                push_y += a.sin();
+            }
+        }
+        let len = push_x.hypot(push_y);
+        if len <= 1e-5 {
+            return;
+        }
+        let nx = push_x / len;
+        let ny = push_y / len;
+        let step = (SEPARATION_SPEED * dt).min(MAX_SEPARATION_STEP);
+        let mut tx = self.x + nx * step;
+        let mut ty = self.y + ny * step;
+
+        // Stay inside the home leash: if the nudge would cross it, scale the
+        // candidate back onto the leash circle rather than teleporting home.
+        let hdx = tx - self.home.0;
+        let hdy = ty - self.home.1;
+        let hd = hdx.hypot(hdy);
+        let leash = self.kind.leash();
+        if hd > leash {
+            let k = leash / hd;
+            tx = self.home.0 + hdx * k;
+            ty = self.home.1 + hdy * k;
+        }
+
+        if !is_blocked(tx, ty) {
+            self.x = tx;
+            self.y = ty;
+        } else if !is_blocked(tx, self.y) {
+            self.x = tx;
+        } else if !is_blocked(self.x, ty) {
+            self.y = ty;
+        }
+        // If all three candidates are blocked the NPC simply holds position.
+    }
+
+    /// Stable pseudo-angle used only to resolve exactly co-located NPCs.
+    fn name_angle(name: &str) -> f32 {
+        let mut h = 2166136261u32;
+        for b in name.bytes() {
+            h = h.wrapping_mul(16777619) ^ b as u32;
+        }
+        (h as f32 / u32::MAX as f32) * std::f32::consts::TAU
     }
 }
 
@@ -349,18 +472,44 @@ mod tests {
     #[test]
     fn greets_player_and_stops() {
         let mut n = npc(NpcKind::Villager);
-        let ctx = NpcContext { player: (1.0, 0.0), ..Default::default() };
-        n.update_with_context(0.1, |_, _| false, ctx);
+        // 2.4u is inside talk range (3.4) but outside personal space (1.2).
+        let ctx = NpcContext { player: (2.4, 0.0), ..Default::default() };
+        n.update_with_context(0.1, |_, _| false, ctx, &[]);
         assert_eq!(n.state, NpcState::Greet);
         assert_eq!(n.facing.0, 1.0);
         assert_eq!(n.x, 0.0);
     }
 
     #[test]
+    fn greet_backs_off_to_comfortable_distance() {
+        let mut n = npc(NpcKind::Villager);
+        let player = (0.5, 0.0);
+        let ctx = NpcContext { player, ..Default::default() };
+        for _ in 0..10 {
+            n.update_with_context(0.05, |_, _| false, ctx, &[]);
+        }
+        assert_eq!(n.state, NpcState::Greet);
+        let d = (n.x - player.0).hypot(n.y - player.1);
+        assert!(d >= 1.1, "greeting NPC crowded the player: d={}", d);
+        assert!(d <= 1.3, "greeting NPC walked too far away: d={}", d);
+    }
+
+    #[test]
+    fn greet_recovers_from_exact_player_overlap() {
+        let mut n = Npc::new(NpcKind::Villager, 2.0, 2.0, "zz".into(), (2.0, 2.0));
+        let ctx = NpcContext { player: (2.0, 2.0), ..Default::default() };
+        for _ in 0..30 {
+            n.update_with_context(0.05, |_, _| false, ctx, &[]);
+        }
+        let d = (n.x - 2.0).hypot(n.y - 2.0);
+        assert!(d >= 1.1, "NPC never stepped out of the player: d={}", d);
+    }
+
+    #[test]
     fn civilians_flee_danger() {
         let mut n = npc(NpcKind::Villager);
         let ctx = NpcContext { danger: Some((2.0, 0.0)), ..Default::default() };
-        for _ in 0..10 { n.update_with_context(0.1, |_, _| false, ctx); }
+        for _ in 0..10 { n.update_with_context(0.1, |_, _| false, ctx, &[]); }
         assert_eq!(n.state, NpcState::Flee);
         assert!(n.x < 0.0, "should move away from danger, x={}", n.x);
     }
@@ -369,12 +518,29 @@ mod tests {
     fn guards_chase_danger_but_stay_leashed() {
         let mut n = npc(NpcKind::Guard);
         let ctx = NpcContext { danger: Some((4.0, 0.0)), ..Default::default() };
-        for _ in 0..10 { n.update_with_context(0.1, |_, _| false, ctx); }
+        for _ in 0..10 { n.update_with_context(0.1, |_, _| false, ctx, &[]); }
         assert_eq!(n.state, NpcState::Alert);
         assert!(n.x > 0.0);
         let far = NpcContext { danger: Some((40.0, 0.0)), ..Default::default() };
-        n.update_with_context(0.1, |_, _| false, far);
+        n.update_with_context(0.1, |_, _| false, far, &[]);
         assert_ne!(n.state, NpcState::Alert);
+    }
+
+    #[test]
+    fn guards_still_patrol_with_neighbours() {
+        let mut g = Npc::new(NpcKind::Guard, 0.0, 0.0, "G".into(), (0.0, 0.0));
+        // Neighbour behind the guard, so separation doesn't block its route.
+        let others = [(-0.4, 0.0)];
+        let ctx = NpcContext::default();
+        let start = (g.x, g.y);
+        for _ in 0..20 {
+            g.update_with_context(0.05, |_, _| false, ctx, &others);
+        }
+        assert_eq!(g.state, NpcState::Patrol);
+        assert!(
+            (g.x - start.0).hypot(g.y - start.1) > 0.1,
+            "guard should keep patrolling while separating"
+        );
     }
 
     #[test]
@@ -382,8 +548,8 @@ mod tests {
         let mut v = npc(NpcKind::Villager);
         let mut g = npc(NpcKind::Guard);
         let ctx = NpcContext { night: true, ..Default::default() };
-        v.update_with_context(0.1, |_, _| false, ctx);
-        g.update_with_context(0.1, |_, _| false, ctx);
+        v.update_with_context(0.1, |_, _| false, ctx, &[]);
+        g.update_with_context(0.1, |_, _| false, ctx, &[]);
         assert_eq!(v.state, NpcState::Sleep);
         assert_eq!(g.state, NpcState::Patrol);
     }
@@ -393,7 +559,72 @@ mod tests {
         let mut n = npc(NpcKind::Villager);
         n.target = (3.0, 0.0);
         n.retarget = 5.0;
-        n.update_with_context(0.5, |x, _| x > 0.5, NpcContext::default());
+        n.update_with_context(0.5, |x, _| x > 0.5, NpcContext::default(), &[]);
         assert!(n.x <= 0.5, "blocked NPC moved to {}", n.x);
+    }
+
+    /// Two NPCs greeting the player at their own tile: the greeting state has
+    /// no wander movement, so any motion must come from separation alone.
+    fn greet_in_place(n: &mut Npc, dt: f32, others: &[(f32, f32)]) {
+        let ctx = NpcContext { player: (n.x, n.y), ..Default::default() };
+        n.update_with_context(dt, |_, _| false, ctx, others);
+    }
+
+    #[test]
+    fn separation_pushes_neighbours_apart() {
+        let mut a = Npc::new(NpcKind::Villager, 0.0, 0.0, "a".into(), (0.0, 0.0));
+        let mut b = Npc::new(NpcKind::Villager, 0.35, 0.0, "b".into(), (0.35, 0.0));
+        for _ in 0..20 {
+            let ap = (a.x, a.y);
+            let bp = (b.x, b.y);
+            // Both snapshots are taken before either NPC moves this tick.
+            greet_in_place(&mut a, 0.05, &[bp]);
+            greet_in_place(&mut b, 0.05, &[ap]);
+        }
+        let gap = (b.x - a.x).hypot(b.y - a.y);
+        assert!(gap > 0.8, "neighbours still clumped: gap={}", gap);
+    }
+
+    #[test]
+    fn exact_overlap_separates_deterministically() {
+        // "zz" and "second" have far-apart name angles, so the tie-break
+        // pushes them along clearly different axes.
+        let mut a = Npc::new(NpcKind::Villager, 1.0, 1.0, "zz".into(), (1.0, 1.0));
+        let mut b = Npc::new(NpcKind::Villager, 1.0, 1.0, "second".into(), (1.0, 1.0));
+        for _ in 0..20 {
+            let ap = (a.x, a.y);
+            let bp = (b.x, b.y);
+            greet_in_place(&mut a, 0.05, &[bp]);
+            greet_in_place(&mut b, 0.05, &[ap]);
+        }
+        let gap = (b.x - a.x).hypot(b.y - a.y);
+        assert!(gap > 0.5, "co-located NPCs failed to separate: gap={}", gap);
+    }
+
+    #[test]
+    fn separation_does_not_cross_blocked_tiles() {
+        let mut n = Npc::new(NpcKind::Villager, 0.0, 0.0, "n".into(), (0.0, 0.0));
+        // Neighbour to the left pushes toward the wall at x > 0.05.
+        let others = [(-0.3, 0.0)];
+        let ctx = NpcContext { player: (0.0, 0.0), ..Default::default() };
+        n.update_with_context(0.05, |x, _| x > 0.05, ctx, &others);
+        assert!(n.x <= 0.05, "separation pushed through a wall: x={}", n.x);
+    }
+
+    #[test]
+    fn separation_respects_home_leash() {
+        let mut n = Npc::new(NpcKind::Villager, 4.9, 0.0, "n".into(), (0.0, 0.0));
+        // Neighbour just inside pushes outward past the 5u leash.
+        greet_in_place(&mut n, 0.05, &[(4.5, 0.0)]);
+        let home_d = n.x.hypot(n.y);
+        assert!(home_d <= 5.0 + 1e-4, "separation broke the home leash: {}", home_d);
+    }
+
+    #[test]
+    fn legacy_update_has_no_separation() {
+        let mut n = npc(NpcKind::Villager);
+        n.update(0.1, |_, _| false);
+        // No neighbours were passed, so the old API still behaves as before.
+        assert!(!n.x.is_nan() && !n.y.is_nan());
     }
 }

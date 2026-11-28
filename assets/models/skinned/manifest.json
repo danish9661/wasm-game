@@ -1,0 +1,51 @@
+{
+  "file": "assets/models/skinned/player_skinned.glb",
+  "clips": [
+    {
+      "name": "attack_1",
+      "duration": 1.566667,
+      "fps": 30.0,
+      "keys": 48
+    },
+    {
+      "name": "dodge_roll",
+      "duration": 1.766667,
+      "fps": 30.0,
+      "keys": 54
+    },
+    {
+      "name": "hit_light",
+      "duration": 1.366667,
+      "fps": 30.0,
+      "keys": 42
+    },
+    {
+      "name": "idle",
+      "duration": 4,
+      "fps": 30.0,
+      "keys": 121
+    },
+    {
+      "name": "walk",
+      "duration": 0.8,
+      "fps": 30.0,
+      "keys": 25
+    }
+  ],
+  "bone_count": 21,
+  "vertex_count": 1436,
+  "triangles": 704,
+  "materials": 7,
+  "bounds": {
+    "min": [
+      -0.218,
+      0,
+      -0.151
+    ],
+    "max": [
+      0.218,
+      1.5804,
+      0.151
+    ]
+  }
+}

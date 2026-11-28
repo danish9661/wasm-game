@@ -28,6 +28,7 @@ use game::sim::{ClientMsg, RoomSpot};
 use game::world::{ChunkCache, TileKind, WorldGen, tile_at, CHUNK_SIZE};
 use crate::network::NetClient;
 use crate::model::{self, Model};
+use crate::model::skin::SkinnedAsset;
 use crate::pipeline3d::{self, Instance, Scene3D, SceneParams};
 use crate::terrain3d;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
@@ -1074,6 +1075,24 @@ pub struct App {
     scene3d_status: String,
     /// Ground height under the player, used to keep the 3D camera at eye level.
     player_height3d: f32,
+    /// Parsed skinned player asset from `assets/models/skinned/player_skinned.glb`.
+    /// `None` keeps the original baked-pose / rigid model path.
+    skinned_player: Option<SkinnedAsset>,
+    /// Model-list slot of the skinned player (appended after generated models).
+    skinned_model_index: Option<usize>,
+    /// Currently selected clip name (reset to 0 when the state changes).
+    skinned_clip: String,
+    /// Clip-local playback time in seconds.
+    skinned_time: f32,
+    /// `anim_clock` value at the previous frame, for computing clip dt.
+    skinned_last_clock: f32,
+}
+
+thread_local! {
+    /// Best-effort fetched bytes of the optional skinned player GLB. Kept
+    /// outside `App` so `fetch_3d_models()` can populate it without holding a
+    /// `RefMut` across an await (see `fetch_3d_models`).
+    static SKINNED_PLAYER_BYTES: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
 // --- 3D vertical slice: model table ---------------------------------------
@@ -1479,7 +1498,25 @@ fn is_character_style(style: SpriteStyle) -> bool {
     )
 }
 
-/// Characters get a gentle tint from their gameplay colour (so hit flashes and
+/// Gameplay-scale lift for characters. A ~1.55u human reads at 50-70px in the
+/// default isometric view at this scale, while still being clearly shorter than
+/// a 3u house. Bosses that are already house-sized get a much smaller lift so
+/// they don't tower over roofs or clip into props.
+const CHARACTER_SCALE: f32 = 1.28;
+const OVERSIZED_CHARACTER_SCALE: f32 = 1.08;
+
+fn character_scale(style: SpriteStyle) -> f32 {
+    match style {
+        SpriteStyle::Colossus
+        | SpriteStyle::Stormcaller
+        | SpriteStyle::ScorpionQueen
+        | SpriteStyle::ToadKing
+        | SpriteStyle::OceanLeviathan => OVERSIZED_CHARACTER_SCALE,
+        _ => CHARACTER_SCALE,
+    }
+}
+
+/// Characters get a deeper version of their gameplay colour (so hit flashes and
 /// co-op ally colours still read); props keep their authored material colours.
 fn scene_tint(style: SpriteStyle, color: [f32; 3], alpha: f32) -> [f32; 4] {
     let character = matches!(
@@ -1507,12 +1544,17 @@ fn scene_tint(style: SpriteStyle, color: [f32; 3], alpha: f32) -> [f32; 4] {
             | SpriteStyle::Raider
     );
     if character {
-        [
-            0.6 + 0.4 * color[0],
-            0.6 + 0.4 * color[1],
-            0.6 + 0.4 * color[2],
-            alpha,
-        ]
+        // Deepen instead of washing toward white: keep a small shadow floor,
+        // then boost saturation. Orange tunics and blue/lavender townsfolk
+        // separate from green/sand terrain, while a white hit flash stays
+        // white and distinct ally hues stay distinct.
+        let lum = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
+        let mut tint = [0.0f32; 3];
+        for i in 0..3 {
+            let saturated = (color[i] + (color[i] - lum) * 0.22).clamp(0.0, 1.0);
+            tint[i] = 0.16 + 0.84 * saturated;
+        }
+        [tint[0], tint[1], tint[2], alpha]
     } else {
         [1.0, 1.0, 1.0, alpha]
     }
@@ -1530,7 +1572,21 @@ fn scene_ground(x: f32, y: f32, z: f32, half_w: f32, half_d: f32, tint: [f32; 4]
         &transform,
         &model::math4::scaling(half_w.max(0.01), 1.0, half_d.max(0.01)),
     );
-    Instance { transform, tint }
+    Instance { transform, tint, joint_offset: 0 }
+}
+
+/// Dark footprint under a character, drawn with the existing ground-quad model
+/// so it costs no extra draw call. Sits just above the tile to avoid z-fighting
+/// with the terrain while staying under the character's feet.
+fn scene_character_shadow(x: f32, y: f32, z: f32, scale: f32) -> Instance {
+    scene_ground(
+        x,
+        y + 0.025,
+        z,
+        0.32 * scale,
+        0.24 * scale,
+        [0.02, 0.018, 0.025, 0.40],
+    )
 }
 
 /// Camera-facing billboard instance: translation * yaw(45°) * non-uniform scale.
@@ -1552,7 +1608,7 @@ fn scene_billboard(
         &transform,
         &model::math4::scaling(half_w.max(0.01), half_h.max(0.01), 1.0),
     );
-    Instance { transform, tint }
+    Instance { transform, tint, joint_offset: 0 }
 }
 
 impl App {
@@ -1610,6 +1666,12 @@ impl App {
             });
             bytes.extend(try_join_all(pending).await?);
         }
+        // The skinned player lives in a sub-directory and is NOT in
+        // GLB_MODELS. A missing asset is normal: keep the baked-pose fallback.
+        let skinned = pipeline3d::fetch_glb("assets/models/skinned/player_skinned.glb")
+            .await
+            .ok();
+        SKINNED_PLAYER_BYTES.with(|slot| *slot.borrow_mut() = skinned);
         Ok(bytes)
     }
 
@@ -1642,6 +1704,39 @@ impl App {
             IDX_TERRAIN,
             model::upload_geometry(terrain, &self.device, &self.queue),
         );
+        // Optional skinned player: parsed separately (not part of GLB_MODELS)
+        // and appended as its own model slot. Any failure leaves the original
+        // player model / baked pose path in place.
+        let skinned_blob = SKINNED_PLAYER_BYTES.with(|slot| slot.borrow_mut().take());
+        self.skinned_player = None;
+        self.skinned_model_index = None;
+        self.skinned_clip.clear();
+        self.skinned_time = 0.0;
+        self.skinned_last_clock = self.anim_clock;
+        if let Some(blob) = skinned_blob {
+            match model::parse_glb_with_skin(&blob) {
+                Ok((geometry, parsed_skin)) => match SkinnedAsset::from_parsed(parsed_skin.clone()) {
+                    Some(asset) => {
+                        glog(&format!(
+                            "[gfx] skinned player: {} joints, clips {:?}",
+                            asset.joint_count,
+                            asset.clip_names()
+                        ));
+                        let model = model::upload_skinned_geometry(
+                            geometry,
+                            parsed_skin,
+                            &self.device,
+                            &self.queue,
+                        );
+                        models.push(model);
+                        self.skinned_model_index = Some(models.len() - 1);
+                        self.skinned_player = Some(asset);
+                    }
+                    None => glog("[gfx] skinned player GLB had no JOINTS_0/WEIGHTS_0; using baked poses"),
+                },
+                Err(e) => glog(&format!("[gfx] skinned player load failed: {e}; using baked poses")),
+            }
+        }
         let mut scene = Scene3D::new(
             &self.device,
             self.config.format,
@@ -1690,11 +1785,14 @@ impl App {
 
         // Screen pixels per world unit, matching Scene3D's half_height/zoom.
         let px_per_unit = (self.viewport[1] * self.zoom / 12.0).max(1.0);
-        let mut placements: Vec<Vec<Instance>> = (0..model_count()).map(|_| Vec::new()).collect();
+        // One extra slot when the skinned player model was appended at boot.
+        let placement_count = model_count() + usize::from(self.skinned_player.is_some());
+        let mut placements: Vec<Vec<Instance>> = (0..placement_count).map(|_| Vec::new()).collect();
         // The terrain mesh is baked in world coordinates: one identity instance.
         placements[IDX_TERRAIN].push(Instance {
             transform: model::math4::identity(),
             tint: [1.0, 1.0, 1.0, 1.0],
+            joint_offset: 0,
         });
         // Player GLB: Y-up, base on the ground, facing from the simulation.
         // Authored clip motion is sampled here so the model walks/strikes
@@ -1708,27 +1806,75 @@ impl App {
             self.player.hurt_timer,
         );
         let pose = player_pose_model(clip, self.anim_clock);
-        let baked = pose != "player";
+        // A real skinned GLB supersedes per-frame baked poses. Its joints
+        // already contain limb motion, so the procedural whole-body offsets
+        // are suppressed on that path only.
+        let skinned = self.skinned_player.is_some();
+        let baked = !skinned && pose != "player";
         let (side, bob, forward) = anim_offset(clip, self.anim_clock);
-        // Baked rig frames already contain limb motion and hip bob. When they
-        // are unavailable, keep the amplified whole-body motion so the player
-        // still reads as moving instead of a statue.
-        let hop = if baked { 0.0 } else { (self.anim_clock * 12.0).sin() * 0.07 * walk_amount };
-        let bob = if baked { bob } else { bob * 6.0 + hop };
-        let scale = if baked {
-            1.0
+        let hop = if baked || skinned { 0.0 } else { (self.anim_clock * 12.0).sin() * 0.07 * walk_amount };
+        let bob = if skinned {
+            0.0
+        } else if baked {
+            bob
         } else {
-            1.0 + 0.035 * walk_amount * (self.anim_clock * 12.0 + 1.57).sin()
+            bob * 6.0 + hop
         };
+        // Keep the player at the same boosted scale as human NPCs; the skinned
+        // and baked paths carry their own limb motion, so only the rigid
+        // fallback gets the extra squash/stretch pulse.
+        let scale = CHARACTER_SCALE
+            * if baked || skinned {
+                1.0
+            } else {
+                1.0 + 0.035 * walk_amount * (self.anim_clock * 12.0 + 1.57).sin()
+            };
         let fx = self.player.facing.0;
         let fy = self.player.facing.1;
-        placements[model_index(pose)].push(pipeline3d::instance_at(
-            self.player.x + side * 1.5 * fx - forward * 2.0 * fy,
-            player_h + bob.max(-0.12),
-            self.player.y + side * 1.5 * fy + forward * 2.0 * fx,
-            yaw,
-            scale,
-            [1.0, 1.0, 1.0, 1.0],
+        if skinned {
+            // Advance a clip-local clock from the frame clock. Switching
+            // gameplay state restarts the new clip at t = 0; otherwise wrap
+            // through the sampler so loops and one-shots stay continuous.
+            let dt = (self.anim_clock - self.skinned_last_clock).clamp(0.0, 0.25);
+            self.skinned_last_clock = self.anim_clock;
+            if self.skinned_clip != clip {
+                self.skinned_clip = clip.to_owned();
+                self.skinned_time = 0.0;
+            } else {
+                self.skinned_time += dt;
+            }
+            let matrices = self
+                .skinned_player
+                .as_ref()
+                .unwrap()
+                .sample_named(clip, self.skinned_time, true);
+            scene.set_joints(&self.device, &self.queue, &matrices);
+            let mut inst = pipeline3d::instance_at(
+                self.player.x,
+                player_h + bob.max(-0.12),
+                self.player.y,
+                yaw,
+                scale,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            inst.joint_offset = 0; // one character currently occupies the buffer
+            placements[self.skinned_model_index.unwrap()].push(inst);
+        } else {
+            placements[model_index(pose)].push(pipeline3d::instance_at(
+                self.player.x + side * 1.5 * fx - forward * 2.0 * fy,
+                player_h + bob.max(-0.12),
+                self.player.y + side * 1.5 * fy + forward * 2.0 * fx,
+                yaw,
+                scale,
+                [1.0, 1.0, 1.0, 1.0],
+            ));
+        }
+        // Contact shadow in the shared ground batch (no new draw call).
+        placements[IDX_GROUND].push(scene_character_shadow(
+            self.player.x,
+            player_h,
+            self.player.y,
+            CHARACTER_SCALE,
         ));
 
         // Every sprite from the sim is represented: GLBs for entities/props,
@@ -1771,10 +1917,16 @@ impl App {
                 placements[idx].push(scene_billboard(sp.x, y, sp.y, hw, hh, bias, tint));
             } else {
                 let yaw = sp.facing.1.atan2(sp.facing.0);
-                let mut scale = match sp.style {
-                    SpriteStyle::Bush | SpriteStyle::Flower | SpriteStyle::GrassTuft
-                    | SpriteStyle::Fern | SpriteStyle::Mushroom => 0.9,
-                    _ => 1.0,
+                let character = is_character_style(sp.style);
+                let char_scale = character_scale(sp.style);
+                let mut scale = if character {
+                    char_scale
+                } else {
+                    match sp.style {
+                        SpriteStyle::Bush | SpriteStyle::Flower | SpriteStyle::GrassTuft
+                        | SpriteStyle::Fern | SpriteStyle::Mushroom => 0.9,
+                        _ => 1.0,
+                    }
                 };
                 // Position-derived seed keeps neighbouring entities out of
                 // lockstep without any per-entity runtime storage. It only
@@ -1836,6 +1988,13 @@ impl App {
                     scale,
                     scene_tint(sp.style, sp.color, sp.alpha),
                 ));
+                if character {
+                    // Shadow stays under the feet (not the bob/stride offset)
+                    // and uses the same ground batch as loot/rings/telegraphs.
+                    placements[IDX_GROUND].push(scene_character_shadow(
+                        sp.x, h, sp.y, char_scale,
+                    ));
+                }
             }
         }
 
@@ -1900,11 +2059,21 @@ impl App {
             .map(|(_, v)| v.len())
             .sum();
         scene.set_instances(&self.device, &self.queue, placements);
+        let skin_info = match self.skinned_player.as_ref() {
+            Some(asset) => format!(
+                ", skin={} {:.2}/{:.2}s",
+                self.skinned_clip,
+                self.skinned_time,
+                asset.clip_duration(&self.skinned_clip).unwrap_or(0.0)
+            ),
+            None => String::new(),
+        };
         self.scene3d_status = format!(
-            "3d: {}; entities={} overlays={}",
+            "3d: {}; entities={} overlays={}{}",
             scene.stats(),
             entities,
-            billboards
+            billboards,
+            skin_info
         );
     }
 
@@ -2753,6 +2922,11 @@ impl App {
             terrain_center: None,
             scene3d_status: String::from("3d: not loaded"),
             player_height3d: 0.0,
+            skinned_player: None,
+            skinned_model_index: None,
+            skinned_clip: String::new(),
+            skinned_time: 0.0,
+            skinned_last_clock: 0.0,
         };
 
         // Multiplayer: `?mp=ws://host:port[&name=Alias][&token=abc]` joins a
@@ -6588,6 +6762,10 @@ impl App {
         // Townsfolk wander; village guards actively defend the hamlet by chasing
         // and striking any hostile enemy that comes near, then return to strolling.
         let enemy_spots: Vec<(f32, f32)> = self.enemies.enemies().map(|e| (e.x, e.y)).collect();
+        // Snapshot every townsperson's position before the mutable loop so the
+        // AI can apply a deterministic crowd-separation nudge from its peers.
+        let npc_spots: Vec<(f32, f32)> = self.npcs.iter().map(|n| (n.x, n.y)).collect();
+        let mut others: Vec<(f32, f32)> = Vec::with_capacity(npc_spots.len().saturating_sub(1));
         // (edits resolve inline: this closure outlives into the NPC loop
         // below, so `etile`'s whole-`self` borrow cannot be used here).
         let offline = self.net.is_none();
@@ -6610,7 +6788,7 @@ impl App {
         // player, guards and golems patrol and give chase. The state machine
         // lives in game/src/npc.rs; the renderer only supplies world facts.
         let night = game::daynight::daylight(self.time_of_day) < 0.35;
-        for n in self.npcs.iter_mut() {
+        for (i, n) in self.npcs.iter_mut().enumerate() {
             let mut danger: Option<(f32, (f32, f32))> = None;
             for &(ex, ey) in &enemy_spots {
                 let d = (ex - n.x).hypot(ey - n.y);
@@ -6624,7 +6802,15 @@ impl App {
                 night,
                 talk_range: 3.4,
             };
-            n.update_with_context(dt, &mut blocked, ctx);
+            // Every NPC except this one — never include its own position,
+            // which would look like a zero-distance neighbour.
+            others.clear();
+            for (j, &spot) in npc_spots.iter().enumerate() {
+                if j != i {
+                    others.push(spot);
+                }
+            }
+            n.update_with_context(dt, &mut blocked, ctx, &others);
         }
         let enemy_speed = game::enemy::Enemy::speed_scale_for_level(self.player.level);
         // (edits resolve inline: the enemy loop below borrows `enemies`

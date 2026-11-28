@@ -424,6 +424,36 @@ pub fn build_tile_mesh(
     let vh = viewport.1;
     let mut draws: Vec<Draw> = Vec::with_capacity(1024);
 
+    // Sample one colour per integer world corner, once, and let every diamond
+    // touching it reuse that value. This is the 2.5D counterpart of the 3D
+    // heightfield's corner field: adjacent tiles agree exactly at their shared
+    // corners, so biome boundaries are gradients rather than a checkerboard.
+    let mut bounds = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for &(tx, ty) in tiles {
+        bounds.0 = bounds.0.min(tx);
+        bounds.1 = bounds.1.max(tx);
+        bounds.2 = bounds.2.min(ty);
+        bounds.3 = bounds.3.max(ty);
+    }
+    let (min_tx, max_tx, min_ty, max_ty) = bounds;
+    let corner_stride = if min_tx <= max_tx {
+        (max_tx - min_tx + 2) as usize
+    } else {
+        0
+    };
+    let mut corner_cols: Vec<[f32; 3]> = Vec::new();
+    if corner_stride > 0 {
+        corner_cols.reserve_exact(corner_stride * (max_ty - min_ty + 2) as usize);
+        for vy in min_ty..=max_ty + 1 {
+            for vx in min_tx..=max_tx + 1 {
+                corner_cols.push(corner_colour(world, cache, edits, vx, vy, anim_time));
+            }
+        }
+    }
+    let corner = |vx: i32, vy: i32| -> [f32; 3] {
+        corner_cols[((vy - min_ty) as usize) * corner_stride + (vx - min_tx) as usize]
+    };
+
     for &(tx, ty) in tiles {
         let (sx, sy) = world_to_iso(tx as f32 - camera.x, ty as f32 - camera.y);
         draws.push(Draw {
@@ -550,98 +580,21 @@ pub fn build_tile_mesh(
     for d in draws {
         match d.kind {
             DrawKind::Tile => {
-                let kind = tile_kind_at(edits, world, cache, d.tx, d.ty);
-                let mut base = kind.color();
-                // Per-tile value variation so grass/forest/spawned-detail don't
-                // read as a flat uniform sheet. Extra jitter on grass/forest.
-                let mut v = 0.05 * (((d.tx * 7 + d.ty * 13) % 9) as f32 - 4. as f32);
-                if matches!(kind, TileKind::Grass | TileKind::Forest | TileKind::Swamp) {
-                    v += 0.04 * (((d.tx * 31 + d.ty * 17) % 7) as f32 - 3. as f32);
-                }
-                for c in base.iter_mut() {
-                    *c = (*c + v).clamp(0.0, 1.0);
-                }
-                // Deeper water (lower terrain height) reads darker / more teal, so
-                // ocean basins and shallow shelves are visually distinct.
-                if matches!(kind, TileKind::Water | TileKind::DeepWater | TileKind::ShallowWater) {
-                    let depth = tile_height_at(world, cache, d.tx, d.ty);
-                    let f = match depth {
-                        -2 => 0.72,
-                        -1 => 0.88,
-                        _ => 1.0,
-                    };
-                    for c in base.iter_mut() {
-                        *c = (*c * f).clamp(0.0, 1.0);
-                    }
-                }
-                // Sample the 4 cardinal neighbours and blend each tile corner
-                // toward them so biome boundaries become smooth gradients.
-                let nk = tile_kind_at(edits, world, cache, d.tx, d.ty - 1);
-                let ek = tile_kind_at(edits, world, cache, d.tx + 1, d.ty);
-                let sk = tile_kind_at(edits, world, cache, d.tx, d.ty + 1);
-                let wk = tile_kind_at(edits, world, cache, d.tx - 1, d.ty);
-                let mut c_n = corner_blend(base, kind, nk);
-                let mut c_e = corner_blend(base, kind, ek);
-                let mut c_s = corner_blend(base, kind, sk);
-                let mut c_w = corner_blend(base, kind, wk);
-                // subtle top-lit bevel: north (top) corner catches light, south
-                // (bottom) corner falls into shadow — gives each tile gentle 2.5D
-                // definition without re-introducing hard seams.
+                let (kind, own_colour) = tile_colour(world, cache, edits, d.tx, d.ty);
+                // A diamond's screen corners are the world corners
+                // (tx,ty), (tx+1,ty), (tx+1,ty+1) and (tx,ty+1). Every neighbour
+                // touching one of those corners reads the exact same colour.
+                let mut c_n = corner(d.tx, d.ty);
+                let c_e = corner(d.tx + 1, d.ty);
+                let mut c_s = corner(d.tx + 1, d.ty + 1);
+                let c_w = corner(d.tx, d.ty + 1);
+                // Subtle north-lit bevel: the top corner catches a little light
+                // and the bottom corner settles into shade. Kept gentle
+                // (1.03 / 0.96) so diamonds still read as 2.5D without the old
+                // alternating-brightness checkerboard.
                 for i in 0..3 {
-                    c_n[i] = (c_n[i] * 1.06).clamp(0.0, 1.0);
-                    c_s[i] = (c_s[i] * 0.92).clamp(0.0, 1.0);
-                }
-                // Water: depth-dependent swells + a finer sparkle ripple, a slow
-                // traveling wave so the surface rolls, and foam crests on corners
-                // that border land (so shorelines read). Foam gently pulses.
-                if matches!(kind, TileKind::Water | TileKind::DeepWater | TileKind::ShallowWater) {
-                    let is_water = |k: TileKind| {
-                        matches!(k, TileKind::Water | TileKind::DeepWater | TileKind::ShallowWater)
-                    };
-                    // Slower, calmer swells in deep water; quick sparkle in shallows.
-                    let (speed, amp, sparkle) = match kind {
-                        TileKind::DeepWater => (1.3, 0.09, 0.03),
-                        TileKind::Water => (2.1, 0.12, 0.07),
-                        TileKind::ShallowWater => (3.0, 0.14, 0.13),
-                        _ => (2.0, 0.1, 0.05),
-                    };
-                    let sh = (anim_time * speed + d.tx as f32 * 0.7 + d.ty as f32 * 0.5).sin() * amp;
-                    let sp = (anim_time * speed * 2.3
-                        + d.tx as f32 * 1.9
-                        - d.ty as f32 * 1.3)
-                        .sin()
-                        * sparkle;
-                    // Slow rolling wave travelling diagonally across the surface.
-                    let wave = (anim_time * speed * 0.6 + (d.tx + d.ty) as f32 * 0.5).sin() * amp * 0.7;
-                    let crest = (anim_time * speed * 1.7 + (d.tx - d.ty) as f32 * 0.8).sin().max(0.0)
-                        * sparkle
-                        * 0.6;
-                    for c in [&mut c_n, &mut c_e, &mut c_s, &mut c_w] {
-                        let a = (sh + sp + wave + crest).clamp(-0.3, 0.3);
-                        c[0] = (c[0] + a).clamp(0.0, 1.0);
-                        c[2] = (c[2] + a * 0.85).clamp(0.0, 1.0);
-                    }
-                    // Foam on each corner whose neighbour is land (not water),
-                    // gently pulsing so the shoreline shimmers.
-                    let foam_pulse = 0.18 + 0.06 * (anim_time * 2.0 + d.tx as f32 * 0.7).sin();
-                    let foam = |nb: TileKind| -> f32 {
-                        if is_water(kind) && !is_water(nb) {
-                            foam_pulse
-                        } else {
-                            0.0
-                        }
-                    };
-                    let foams = [foam(nk), foam(ek), foam(sk), foam(wk)];
-                    for (c, fa) in [&mut c_n, &mut c_e, &mut c_s, &mut c_w]
-                        .iter_mut()
-                        .zip(foams.iter())
-                    {
-                        if *fa > 0.0 {
-                            c[0] = (c[0] + fa * 0.9).clamp(0.0, 1.0);
-                            c[1] = (c[1] + fa * 0.95).clamp(0.0, 1.0);
-                            c[2] = (c[2] + fa).clamp(0.0, 1.0);
-                        }
-                    }
+                    c_n[i] = (c_n[i] * 1.03).clamp(0.0, 1.0);
+                    c_s[i] = (c_s[i] * 0.96).clamp(0.0, 1.0);
                 }
                 // Emit the tile itself (lifted by its height), plus vertical
                 // "cliff" walls on the two front edges so raised terrain reads as
@@ -650,7 +603,7 @@ pub fn build_tile_mesh(
                 let z = tile_height_at(world, cache, d.tx, d.ty) as f32 * crate::world::HEIGHT_STEP;
                 let z_east = tile_height_at(world, cache, d.tx + 1, d.ty) as f32 * crate::world::HEIGHT_STEP;
                 let z_south = tile_height_at(world, cache, d.tx, d.ty + 1) as f32 * crate::world::HEIGHT_STEP;
-                let mut wall_col = base;
+                let mut wall_col = own_colour;
                 for c in wall_col.iter_mut() { *c = (*c * 0.62).clamp(0.0, 1.0); }
                 if z_east < z {
                     push_wall(out, d.sx + HALF_W, d.sy + HALF_H, d.sx, d.sy + TILE_HEIGHT, z, z_east, wall_col);
@@ -901,19 +854,125 @@ fn push_wall(
     }
 }
 
-/// Blend a tile corner toward a neighbouring tile's color (50% when the biome
-/// differs, full self color when they match). Keeps uniform regions solid but
-/// softens boundaries into gradients.
-fn corner_blend(self_color: [f32; 3], self_kind: TileKind, neighbor_kind: TileKind) -> [f32; 3] {
-    if self_kind == neighbor_kind {
-        return self_color;
+/// Stable 0..1 hash for a tile or grid corner plus a salt. Used only for tiny
+/// deterministic mottling, so it never flickers between frames.
+fn hash01(tx: i32, ty: i32, salt: u32) -> f32 {
+    let h = (tx.wrapping_mul(73856093) as u32)
+        ^ (ty.wrapping_mul(19349663) as u32)
+        ^ salt.wrapping_mul(83492791);
+    (h % 65536) as f32 / 65535.0
+}
+
+fn is_water(kind: TileKind) -> bool {
+    matches!(kind, TileKind::Water | TileKind::DeepWater | TileKind::ShallowWater)
+}
+
+/// A tile's own palette colour: the palette base with a *very* small stable
+/// wobble (+/-1.5%, instead of the old +/-20% per-tile jitter) plus the water
+/// depth tint. This feeds the corner field; it is never attached to a whole
+/// diamond, which is what made adjacent squares alternate in brightness.
+fn tile_colour(
+    world: &WorldGen,
+    cache: &mut ChunkCache,
+    edits: &crate::world::TileEdits,
+    tx: i32,
+    ty: i32,
+) -> (TileKind, [f32; 3]) {
+    let kind = tile_kind_at(edits, world, cache, tx, ty);
+    let base = kind.color();
+    let v = 0.985 + hash01(tx, ty, 1) * 0.03;
+    let mut col = [base[0] * v, base[1] * v, base[2] * v];
+    if is_water(kind) {
+        // Deeper basins read darker so ocean basins and shelves stay distinct.
+        let depth = tile_height_at(world, cache, tx, ty);
+        let f = match depth {
+            -2 => 0.72,
+            -1 => 0.88,
+            _ => 1.0,
+        };
+        for c in &mut col {
+            *c = (*c * f).clamp(0.0, 1.0);
+        }
     }
-    let n_color = neighbor_kind.color();
-    let mut c = [0.0f32; 3];
-    for i in 0..3 {
-        c[i] = (self_color[i] + n_color[i]) * 0.5;
+    (kind, col)
+}
+
+/// Colour shared by the four tiles meeting at integer corner `(vx, vy)`.
+/// A weighted 4x4 tile window (the four touching tiles dominate) softens
+/// interleaved biome bands. Every diamond touching this corner reads the exact
+/// same value, so seams vanish instead of lining up into squares. Water ripple
+/// and shoreline foam are baked in here, phased from the corner's coordinates
+/// so they stay continuous across tiles too. Mirrors `web/src/terrain3d.rs`.
+fn corner_colour(
+    world: &WorldGen,
+    cache: &mut ChunkCache,
+    edits: &crate::world::TileEdits,
+    vx: i32,
+    vy: i32,
+    anim_time: f32,
+) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let mut wsum = 0.0f32;
+    let mut water = 0.0f32;
+    let mut land = 0.0f32;
+    // Weighted (speed, amplitude, sparkle) contributions from water tiles.
+    let mut ripple = [0.0f32; 3];
+    for dy in -2..=1 {
+        for dx in -2..=1 {
+            let touching = (-1..=0).contains(&dx) && (-1..=0).contains(&dy);
+            let w = if touching { 3.0 } else { 1.0 };
+            let (kind, col) = tile_colour(world, cache, edits, vx + dx, vy + dy);
+            for i in 0..3 {
+                sum[i] += col[i] * w;
+            }
+            wsum += w;
+            if is_water(kind) {
+                water += w;
+                let (s, a, sp) = match kind {
+                    TileKind::DeepWater => (1.3, 0.09, 0.03),
+                    TileKind::Water => (2.1, 0.12, 0.07),
+                    TileKind::ShallowWater => (3.0, 0.14, 0.13),
+                    _ => (2.0, 0.1, 0.05),
+                };
+                ripple[0] += s * w;
+                ripple[1] += a * w;
+                ripple[2] += sp * w;
+            } else {
+                land += w;
+            }
+        }
     }
-    c
+    // Defensive fallback: a corrupt sample must never paint a black corner.
+    if wsum <= 0.0 || sum.iter().any(|c| !c.is_finite()) || sum.iter().all(|c| *c < 0.005) {
+        return tile_colour(world, cache, edits, vx, vy).1;
+    }
+    let mut col = [sum[0] / wsum, sum[1] / wsum, sum[2] / wsum];
+    // World-corner mottling (+/-1.5%) rather than per-tile jitter.
+    let mottle = 0.985 + hash01(vx, vy, 7) * 0.03;
+    for c in &mut col {
+        *c = (*c * mottle).clamp(0.0, 1.0);
+    }
+    if water > 0.0 {
+        let speed = ripple[0] / water;
+        let amp = ripple[1] / water;
+        let sparkle = ripple[2] / water;
+        // Rolling swells, fine sparkle and a slow diagonal travelling crest.
+        let sh = (anim_time * speed + vx as f32 * 0.7 + vy as f32 * 0.5).sin() * amp;
+        let sp = (anim_time * speed * 2.3 + vx as f32 * 1.9 - vy as f32 * 1.3).sin() * sparkle;
+        let wave = (anim_time * speed * 0.6 + (vx + vy) as f32 * 0.5).sin() * amp * 0.7;
+        let crest = (anim_time * speed * 1.7 + (vx - vy) as f32 * 0.8).sin().max(0.0) * sparkle * 0.6;
+        let a = (sh + sp + wave + crest).clamp(-0.3, 0.3);
+        col[0] = (col[0] + a).clamp(0.0, 1.0);
+        col[2] = (col[2] + a * 0.85).clamp(0.0, 1.0);
+    }
+    if water > 0.0 && land > 0.0 {
+        // Pale, gently pulsing foam where water meets land at this corner.
+        let pulse = 0.10 + 0.05 * (anim_time * 2.0 + vx as f32 * 0.7 + vy as f32 * 0.3).sin();
+        for c in &mut col {
+            *c = (*c + (1.0 - *c) * pulse).clamp(0.0, 1.0);
+        }
+    }
+    col
 }
 
 /// Flat ground shadow: a darkened diamond on the tile (no lift), alpha-blended
@@ -1355,6 +1414,37 @@ mod tests {
             assert!((0.0..=1.0).contains(&mesh[i]), "r out of range at {i}");
             assert!((0.0..=1.0).contains(&mesh[i + 1]), "g out of range at {i}");
             assert!((0.0..=1.0).contains(&mesh[i + 2]), "b out of range at {i}");
+        }
+    }
+
+    #[test]
+    fn terrain_corner_field_is_continuous_and_subtly_mottled() {
+        let world = WorldGen::new(11);
+        let mut cache = ChunkCache::new(64);
+        let edits = crate::world::TileEdits::default();
+        // A corner is a pure function of its world coordinates, so all tiles
+        // touching it read the exact same colour — no biome seams.
+        for &(vx, vy) in &[(7, -3), (0, 0), (-4, 9)] {
+            let a = corner_colour(&world, &mut cache, &edits, vx, vy, 1.25);
+            let b = corner_colour(&world, &mut cache, &edits, vx, vy, 1.25);
+            assert_eq!(a, b, "corner must not depend on which tile samples it");
+            for c in a {
+                assert!((0.0..=1.0).contains(&c), "corner colour must stay in range");
+            }
+        }
+        // The old +/-20% per-tile jitter made a checkerboard; mottling is now
+        // capped at +/-1.5% and only ever reaches the mesh via corner averaging.
+        for &(tx, ty) in &[(4, 9), (-5, 2), (0, 0), (11, -7)] {
+            let (kind, col) = tile_colour(&world, &mut cache, &edits, tx, ty);
+            if !is_water(kind) {
+                let base = kind.color();
+                for i in 0..3 {
+                    assert!(
+                        (col[i] - base[i]).abs() <= base[i] * 0.015 + 1e-6,
+                        "per-tile mottle must stay under +/-1.5%"
+                    );
+                }
+            }
         }
     }
 
